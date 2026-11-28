@@ -51,6 +51,10 @@ QUOTA_FROM = 100      # 前 100 名免实体配额（= top_k 40 时不触发；2
 QUOTA_PER = 4         # 配额区内每实体最多 4 条
 SUPP_MAX = 10         # 查询实体补充池上限
 SUPP_PER = 2
+# 2026-11-28：字面命中强度的系数。原来是 8，导致 probe 里一个常见词就能把
+# 字面重合的条目全顶到前面，把「重要度中等、但和这句话一个字都不重」的目标条目
+# 挤到 400~1900 名（实测 ① 档 8 题的目标条目 _s 全为 0）。可调，用于找平衡点。
+LIT_W = float(os.environ.get("BENCH22_LIT_W", "8"))
 
 STOP = set("的了是我你他她它在有和就都而及与着或一个这那什么怎么为很还也吧呢啊嘛")
 GENERIC_ENT = set(["用户", "助手", "我", "你", "他", "她", "小满", "owner", "assistant", "user"])
@@ -105,6 +109,19 @@ NEW_PROMPT = """把下面这段聊天提炼成记忆（只输出一个 JSON 对�
 # 2026-11-26 A/B 开关：BENCH22_PROMPT=old 用初版（25 条版），默认用事实化新版。
 if os.environ.get("BENCH22_PROMPT") != "old":
     CONDENSE_PROMPT = NEW_PROMPT
+
+# 2026-11-29：BENCH22_BLOCK=1 切「一件事写成一段」。
+# 动机：M02 一道题要复述一个 case 的四五个细节，而「一句话一条」把细节拆散，
+# 30 个注入名额装不全。10 天 A/B：条目 709→489，每条 34→66 字，总字数只多 21%，
+# 单条能覆盖 5~8 个要点（例：修台钟那条同时有 游丝断 / 塞尺片 / 三个钟头 / 0.1毫米 / 一周差不到一分钟）。
+if os.environ.get("BENCH22_BLOCK") == "1":
+    CONDENSE_PROMPT = CONDENSE_PROMPT.replace(
+        "7. 一条只讲一个事实，不要合并（**规则 13 的矛盾合并除外**）。禁令/忌口/例外逐一成条。",
+        "7. 【一件事写成一段】同一个对象 / 同一件事的多个侧面（起因、过程、细节、数字、结果、谁说了什么）"
+        "写成一段 80~150 字，不要拆成好几条；不同的事才分开成段。禁令/忌口/例外各自成段。")
+    CONDENSE_PROMPT = CONDENSE_PROMPT.replace(
+        "11. entries 不超过 60 条。",
+        "11. entries 不超过 30 条（每段要长，宁少勿碎）。")
 
 
 def _norm(v):
@@ -552,7 +569,8 @@ class Engine:
                     s += math.log(1 + N / (1 + df.get(g, 0)))
             ch = sum(1 for c in qchars if c in t)
             kw = sum(1 for x in e["entities"] if x and x in q)
-            base = self.weight(e) + s * 8 + ch * 2 + kw * 12
+            e["_s"] = s          # 只记字面命中强度，用来判「这句话有没有锚点」
+            base = self.weight(e) + s * LIT_W + ch * 2 + kw * 12
             if num_ask and NUM_IN_TEXT.search(t):
                 base += 28
             if date_ask and e.get("event_date"):
@@ -631,6 +649,100 @@ class Engine:
                     quota[x] = quota.get(x, 0) + 1
             picked.append(e)
 
+        # 2026-11-28：邻居实体扩展。实测 M02-G126/c 的「爸用旧塞尺片磨成零点一毫米薄钢片
+        # 顶替游丝吊簧片，磨了约三个钟头」排第 87 名——因为那条文本里没有「台钟」二字，
+        # probe 抓不到；但它和排第 21 的条目共享「游丝吊簧片」。
+        # 做法：从已选条目的稀有实体往外扩一跳，把同 case 的细节补回来，替换尾部低分条目。
+        if os.environ.get("BENCH22_EXPAND") == "1" and picked:
+            try:
+                n_xp = int(os.environ.get("BENCH22_EXPAND_N", "10"))
+            except Exception:
+                n_xp = 10
+            try:
+                df_ent = {}
+                for e in ents:
+                    for x in set(e.get("entities") or []):
+                        df_ent[x] = df_ent.get(x, 0) + 1
+                seen = {}
+                for e in picked:
+                    for x in set(e.get("entities") or []):
+                        if x and x not in GENERIC_ENT and x not in PEOPLE:
+                            seen[x] = seen.get(x, 0) + 1
+                cand = {x for x, n in seen.items() if 2 <= df_ent.get(x, 0) <= 40}
+                if cand:
+                    have = {id(e) for e in picked}
+                    pool = []
+                    for e in scored:
+                        if id(e) in have:
+                            continue
+                        k = sum(1 for x in (e.get("entities") or []) if x in cand)
+                        if k:
+                            pool.append((k, -(e.get("importance") or 5), e))
+                    pool.sort(key=lambda t: (-t[0], t[1]))
+                    add = [e for _, _, e in pool[:n_xp]]
+                    if add:
+                        picked = picked[:max(0, len(picked) - len(add))] + add
+            except Exception as ex:
+                self.errors.append("expand: " + str(ex)[:80])
+
+        # 2026-11-28：探索名额。实测 ① 档 8 题的目标条目字面强度全为 0（probe 与它一个字都不重），
+        # 排名 423~1892，永远进不了 40 条——而 probe 里任何一个常见词都能把字面重合的条目顶满。
+        # 做法：末尾留 N 个名额，专给「字面零重合、但 weight 最高」的条目。
+        if os.environ.get("BENCH22_EXPLORE") == "1" and picked:
+            try:
+                n_exp = int(os.environ.get("BENCH22_EXPLORE_N", "8"))
+            except Exception:
+                n_exp = 8
+            try:
+                fixed = [e for e in picked if e.get("_due")]
+                rest = [e for e in picked if not e.get("_due")]
+                have = {id(e) for e in picked}
+                pool = [e for e in scored if id(e) not in have and not (e.get("_s") or 0)]
+                pool.sort(key=lambda x: -self.weight(x))
+                add = pool[:n_exp]
+                if add:
+                    rest = rest[:max(0, len(rest) - len(add))] + add
+                picked = fixed + rest
+            except Exception as ex:
+                self.errors.append("explore: " + str(ex)[:80])
+
+        # 2026-11-28：probe 词垄断限流。实测 NAT22-M01-D2012「下班了 今天窗口难得清闲」
+        # 的注入 40 条里 30 多条都含「窗口」，而答案在「大河坎」上——字面越重合越霸占名额。
+        # 实体配额管不到这种情况：「窗口」根本不在 entities 里。
+        # 做法：probe 的某个 2-gram 在注入里覆盖超过 MONO_MAX 条，就把含它且最不重要的挪出去，
+        # 位置让给没入选的条目。
+        if os.environ.get("BENCH22_MONO") == "1" and picked:
+            try:
+                mono_max = int(os.environ.get("BENCH22_MONO_MAX", "15"))
+            except Exception:
+                mono_max = 15
+            try:
+                fixed = [e for e in picked if e.get("_due")]
+                rest = [e for e in picked if not e.get("_due")]
+                have = {id(e) for e in picked}
+                spare = [e for e in scored if id(e) not in have]
+                # 只挑 probe 里够「实」的 2-gram（避开纯虚词）
+                cand = [g for g in grams if not any(c in STOP for c in g)]
+                spent = True
+                while spent:
+                    spent = False
+                    for g in cand:
+                        hit = [e for e in rest if g in str(e.get("text") or "")]
+                        if len(hit) <= mono_max:
+                            continue
+                        hit.sort(key=lambda x: (x.get("importance") or 5, self.weight(x)))
+                        drop = hit[0]
+                        if spare:
+                            nxt = spare.pop(0)
+                            rest[rest.index(drop)] = nxt
+                        else:
+                            rest.remove(drop)
+                        spent = True
+                        break
+                picked = fixed + rest
+            except Exception as ex:
+                self.errors.append("mono: " + str(ex)[:80])
+
         # 2026-11-27：到期块。约定类（记录日 < 到期日）+ 今天到期 → 提到最前面。
         # 依据：1429 条「未来日期」条目，每天到期通常个位数；G019 那种「今天换车铃」
         # 字面永远匹配不到（问句在说栗子），只能靠日历。
@@ -646,6 +758,10 @@ class Engine:
                     due.append(e)
                 if due:
                     due.sort(key=lambda x: (-(x.get("importance") or 5), str(x.get("src_day") or "")))
+                    # 2026-11-28：到期块内同主题归并。实测 D1004 的到期块里「存电费」
+                    # 有四条不同说法，把该提的「戒奶茶解禁」挤到第 3 条，模型顺着电费答。
+                    # 字面相似度分不开（同主题 0.10、无关 0.26），只有语义能分（同 0.73+，异 ≤0.69）。
+                    due = self._merge_same_topic(due)
                     due = due[:6]
                     for e in due:
                         e["_due"] = True   # 临时标记：注入时显示「今天」
@@ -686,6 +802,64 @@ class Engine:
         if TIME_WORD.search(q):
             picked = sorted(picked, key=lambda e: str(e.get("event_date") or ""), reverse=True)
         return picked[:max(top_k, len(picked))], scored
+
+    def _merge_same_topic(self, group):
+        """把「同一件事的几条不同说法」并成一条，留信息量最大的那个。
+
+        **实测不可用，默认关闭（BENCH22_MERGE=1 才开）**。2026-11-28 全量 95 题：
+        A_nat 65.29 → 63.32，R 51.36 → 48.25，编造率 4.0 → 6.67（超线），
+        H 类 60.0 → 42.7。合并把「两种说法」压成一条并注「说法相近」，
+        模型反而更笃定、不再说拿不准，也更容易补细节。
+        只在到期块（≤6 条）上用，阈值用向量余弦（同主题 0.73~0.86、无关 ≤0.70）。
+        """
+        if os.environ.get("BENCH22_MERGE") != "1" or len(group) < 2:
+            return group
+        try:
+            thr = float(os.environ.get("BENCH22_MERGE_COS", "0.72"))
+        except Exception:
+            thr = 0.72
+        todo = [e for e in group if "vec" not in e]
+        if todo:
+            try:
+                vs = _embed_batch([e["text"] for e in todo], self.gw, phase="ingest")
+                for e, v in zip(todo, vs):
+                    n = _norm(v)
+                    e["vec"] = [x / n for x in v]
+            except Exception as ex:
+                self.errors.append("merge-embed: " + str(ex)[:80])
+                return group
+
+        def vol(x):
+            return len(str(x.get("text") or "")) + (24 if str(x.get("event_date") or "") else 0)
+
+        out = []
+        for e in group:
+            v = e.get("vec")
+            hit = None
+            if v:
+                for k in out:
+                    kv = k.get("vec")
+                    if kv:
+                        try:
+                            if _cos(v, kv) >= thr:
+                                hit = k
+                                break
+                        except Exception:
+                            pass
+            if hit is None:
+                out.append(e)
+                continue
+            if vol(e) > vol(hit):
+                hit["text"] = str(e.get("text") or "")
+                hit["event_date"] = e.get("event_date") or hit.get("event_date")
+                hit["importance"] = max(e.get("importance") or 5, hit.get("importance") or 5)
+                hit["vec"] = e.get("vec") or hit.get("vec")
+            hit["_same"] = int(hit.get("_same") or 0) + 1
+
+        for e in out:
+            if e.get("_same"):
+                e["text"] = str(e.get("text") or "") + "（同一件事另有 %d 条记录，说法相近）" % e["_same"]
+        return out
 
     @staticmethod
     def _qdate(q, now):
