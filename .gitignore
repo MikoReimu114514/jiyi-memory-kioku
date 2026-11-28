@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 环境与密钥：绝不入库
+.env
+.env.*
+!.env.example
+credentials*
+*.pem
+*.key
+
+# 运行产物：缓存、注入、判分结果
+condense-cache*/
+caches/
+runs/
+*.jsonl
+*.log
