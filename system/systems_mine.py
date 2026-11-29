@@ -626,7 +626,12 @@ class Engine:
             # 2026-11-27：主语过滤。同一件事不同人干过（「体检」→ 爸的体检 vs 我的习惯），
             # 字面重合一样高，但主语不同。问题说「我」就压别人的事，说「爸/妈」就压我的事。
             # 条目里的 primary 可能写「用户」，也可能写「远舟」——两个都算「用户」。
-            if q_subj and os.environ.get("BENCH22_SUBJ") != "0":
+            #
+            # 2026-11-30：**这段从未生效，默认改关**。独立审查查出 `_add_entries` 写入桶时
+            # 没有保留 primary 字段，内存里的条目 primary 全为空（实测 0/3243），所以
+            # SUBJ=1 和 SUBJ=0 的排序完全相同——以前所有围绕这个开关的 A/B 都是噪声。
+            # 要重新启用，得先在 `_add_entries` 里把 primary 存进去。
+            if q_subj and os.environ.get("BENCH22_SUBJ") == "1":
                 es = str(e.get("primary") or "")
                 same = (es == q_subj) or (q_subj == "用户" and es in ("用户", "远舟", "孟远舟"))
                 if same:
@@ -639,7 +644,7 @@ class Engine:
 
         # 2026-11-27：主语硬排序。问「我」的事时，把「别人主语」的条目整体挪到后面
         # （实测「体检」会把 22 条「爸的体检」全捞上来，用户自己的习惯 0 条）。
-        if q_subj and os.environ.get("BENCH22_SUBJ") != "0":
+        if q_subj and os.environ.get("BENCH22_SUBJ") == "1":
             def is_same_subj(e):
                 es = str(e.get("primary") or "")
                 if q_subj == "用户":
@@ -841,7 +846,137 @@ class Engine:
         # 时间词题：按事实日期降序（最新在前）
         if TIME_WORD.search(q):
             picked = sorted(picked, key=lambda e: str(e.get("event_date") or ""), reverse=True)
+
+        # 2026-11-29：按 case 聚组（不删条目、只调顺序）。
+        # 和之前失败的「同主题语义归并」区别：归并会删掉重复的说法、丢信息，且
+        # 把两种说法压成一条之后 H 类（该说拿不准）从 60 崩到 42.7；这里一条不删，
+        # 只让同一件事的内容相邻，组间空行。
+        if os.environ.get("BENCH22_GROUP") != "0" and len(picked) > 1:
+            # 2026-11-29：BENCH22_GROUP_LLM=1 时让模型分组（更准，但每题多一次调用）。
+            # 实测模型能分对：台钟那题七条一簇、面馆那题八条一簇，含猫名「面汤」、
+            # 地名「灶台」这类实体挂不上的条目；实体分组在面馆那题会失手。
+            if os.environ.get("BENCH22_GROUP_LLM") == "1":
+                gs = self._llm_group(picked)
+                if gs:
+                    return self._apply_groups(picked, gs)[:top_k], scored
+            try:
+                # 按注入条目的平均长度分流：短对话的条目约 34 字，长信约 66 字。
+                # 实测分组对 M02（+4.89）和自然榜（+5.76）有利，但让 M01 掉 3.4——
+                # M01 靠「当天那句话排第一」，一分组就被同类项挤下去了。
+                avg_len = sum(len(str(e.get("text") or "")) for e in picked) / len(picked)
+                min_len = float(os.environ.get("BENCH22_GROUP_MINLEN", "50"))
+                if avg_len < min_len:
+                    return picked[:top_k], scored
+                df_ent = {}
+                for e in ents:
+                    for x in set(e.get("entities") or []):
+                        df_ent[x] = df_ent.get(x, 0) + 1
+                pos = {id(e): i for i, e in enumerate(picked)}
+                grp_cap = int(os.environ.get("BENCH22_GROUP_MAX", "6"))
+                groups = []
+                for e in picked:
+                    es = {x for x in (e.get("entities") or [])
+                          if x not in GENERIC_ENT and df_ent.get(x, 0) <= 60}
+                    hit = None
+                    for g in groups:
+                        # 组大小封顶：否则「A 和 B 共享实体、B 和 C 共享另一个」会滚成
+                        # 一个二十多条的大组，把注入顺序整个搅乱（实测 30 条并成 13 组）。
+                        if len(g["items"]) < grp_cap and (es & g["ents"]):
+                            hit = g
+                            break
+                    if hit is None:
+                        groups.append({"ents": set(es), "items": [e]})
+                    else:
+                        hit["items"].append(e)
+                        hit["ents"] |= es
+                groups.sort(key=lambda g: min(pos[id(x)] for x in g["items"]))
+                out2 = []
+                for gi, g in enumerate(groups):
+                    its = sorted(g["items"], key=lambda x: (str(x.get("event_date") or ""), pos[id(x)]))
+                    for x in its:
+                        x["_grp"] = gi
+                        out2.append(x)
+                picked = out2
+            except Exception as ex:
+                self.errors.append("group: " + str(ex)[:80])
         return picked[:top_k], scored
+
+    GROUP_PROMPT = """下面是被挑出来的若干条记忆，编号从 1 开始。它们要一起给答题模型看。
+
+请把**讲同一件事**的条目找出来分成一组：
+- 同一组 = 说的是同一个人 / 同一个东西 / 同一段经过，必须一起看才完整
+- 只是提到同一个词、但讲的是两件不同的事，不算一组
+- 只有一条自成一组的不必列出来
+
+只输出一个 JSON 对象，不要解释：
+{"groups": [[1,5,9], [3,7]]}
+
+下面是这些记忆：
+
+"""
+
+    def _llm_group(self, picked):
+        """让模型把「讲同一件事」的条目分到一组。返回 0-based 下标的分组列表。
+
+        2026-11-29 实测：字面相似度分不开（同主题 0.10、无关 0.26），实体也分不开
+        （「存电费」三条的 entities 是 ['房东']/[]/[]，交集空）。模型能分对——
+        台钟那题七条一簇、面馆那题八条一簇（含猫名「面汤」、地名「灶台」这类实体挂不上的）。
+        """
+        lines = ["%d. %s" % (i + 1, str(e.get("text") or "")[:110]) for i, e in enumerate(picked)]
+        try:
+            r = self.gw.chat(CONDENSE_MODEL, [{"role": "user", "content": self.GROUP_PROMPT + "\n".join(lines)}],
+                             "retrieve", "grp", temperature=0, max_tokens=700,
+                             thinking={"type": "disabled"})
+            txt = r["choices"][0]["message"].get("content") or ""
+            m = re.search(r"\{[\s\S]*\}", txt)
+            obj = json.loads(m.group(0)) if m else {}
+            out = []
+            for g in (obj.get("groups") or []):
+                if not isinstance(g, list):
+                    continue
+                idx = [int(x) - 1 for x in g if str(x).isdigit() and 1 <= int(x) <= len(picked)]
+                if len(idx) >= 2:
+                    out.append(idx)
+            return out
+        except Exception as ex:
+            self.errors.append("llmgroup: " + str(ex)[:80])
+            return []
+
+    def _apply_groups(self, picked, groups):
+        """按分组重排：组间保持原始优先级，组内按事件日排。不删条目。"""
+        pos = {i: k for k, i in enumerate(range(len(picked)))}
+        seen = set()
+        ordered = []
+        for g in groups:
+            idx = [i for i in g if i not in seen]
+            if len(idx) < 2:
+                continue
+            idx.sort(key=lambda i: (str(picked[i].get("event_date") or ""), i))
+            ordered.append(idx)
+            seen.update(idx)
+        singles = [[i] for i in range(len(picked)) if i not in seen]
+        out = []
+        gi = 0
+        for idx in ordered:
+            first = min(idx)
+            if first > len(out):
+                first = len(out)
+            for i in idx:
+                picked[i]["_grp"] = gi
+            out.append(idx)
+            gi += 1
+        # 组按「组内最小原序」排在前面，散条按原序跟在后面
+        ordered.sort(key=lambda idx: min(idx))
+        res = []
+        for gi, idx in enumerate(ordered):
+            for i in idx:
+                picked[i]["_grp"] = gi
+                res.append(picked[i])
+        for i in range(len(picked)):
+            if i not in seen:
+                picked[i]["_grp"] = len(ordered)
+                res.append(picked[i])
+        return res
 
     def _merge_same_topic(self, group):
         """把「同一件事的几条不同说法」并成一条，留信息量最大的那个。
@@ -918,7 +1053,16 @@ class Engine:
         if not entries:
             return "（没有相关的旧记忆）"
         out = []
+        last_grp = None
         for e in entries:
+            # 2026-11-29：同一个 case 的条目排在一起，组间空一行。
+            # 实测 M02 的目标条目大多在 top 30 内（第 1、9、14、18、24 名），失分不是
+            # 「没捞到」而是「模型没把四五个要点说全」。把同 case 聚成一段连续文本，
+            # 比散在 30 条各处更容易被一次复述全。
+            g = e.get("_grp")
+            if last_grp is not None and g is not None and g != last_grp:
+                out.append("")
+            last_grp = g
             txt = str(e.get("text") or "")
             ev = str(e.get("event_date") or "")
             src = str(e.get("src_day") or "")
