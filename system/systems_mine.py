@@ -46,9 +46,9 @@ CACHE_DIR = os.environ.get("BENCH22_CACHE", "")
 CAPS_BASE = {"entity": 300, "event": 600, "concept": 400}
 CAPS = {b: int(os.environ.get("BENCH22_CAP_" + b.upper(), str(c))) for b, c in CAPS_BASE.items()}
 DEDUPE_SIM = 0.8
-QUOTA_FROM = 100      # 前 100 名免实体配额（= top_k 40 时不触发；2026-11-27 试过 0/3/10，
-                      # 实测 M01 -5.12 / M02 -1.33：问题点名的实体里常藏着答案，限流会削掉它）
-QUOTA_PER = 4         # 配额区内每实体最多 4 条
+# 2026-11-29：QUOTA_FROM / QUOTA_PER 已随死代码一起删除。原意是「前 100 名免配额，
+# 之后每实体最多 4 条」，但 top_k=30/40 时循环在到 100 之前就 break，从未执行。
+# 这个思路本身实测也是负的（M01 −5.12 / M02 −1.33），详见 docs/results.md。
 SUPP_MAX = 10         # 查询实体补充池上限
 SUPP_PER = 2
 # 2026-11-28：字面命中强度的系数。原来是 8，导致 probe 里一个常见词就能把
@@ -201,9 +201,32 @@ class Engine:
                 return 10 ** 9, obj
         return None
 
+    def _admit(self, d, items, first_turn):
+        """把缓存里的条目放进来：保留每条自己的 turn，并按 cutoff 过滤。
+
+        2026-11-29：原来这里是 `it["turn"] = rows[0][1].get("turn")`，把每条记忆的
+        turn 改写成「当天第一轮」。后果有两个：评测器的 leak / 孪生 / x_diagnostics
+        全建在 used_turns 上，被压成天首轮后失真（30 条压成 19.4）；而且没法按
+        cutoff 过滤——当天晚于 cutoff 的记忆会被注入给早 cutoff 的题（实测
+        M01-G185/d cutoff 238 注入 turn 249 的「开罐头」，M01 19 条越界）。
+        """
+        cut = getattr(self, "cutoff_turn", None)
+        out = []
+        for it in items:
+            if it.get("turn") is None:
+                it["turn"] = first_turn
+            if cut and (it.get("turn") or 0) > cut:
+                continue
+            it["src_day"] = d
+            out.append(it)
+        return out
+
     def _save_cache(self, d, items, covered_through):
         p = self._cache_path(d)
-        if not p:
+        # 2026-11-29：跑分时只读。原来评测跑分过程会「补算尾巴」并把结果写回共享缓存，
+        # 于是同一个目录被不同 run 反复改写——实测 fixM01 跑完之后，v16mixed 里的条目变了，
+        # 再拷出来的 M01 掉 4 分，结果不可复现。设 BENCH22_CACHE_RO=1 后只读不写。
+        if not p or getattr(self, "frozen", False) or os.environ.get("BENCH22_CACHE_RO") == "1":
             return
         try:
             os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -231,21 +254,15 @@ class Engine:
                 # 缓存覆盖到当天最后一轮 → 直接复用
                 if cov >= last_turn:
                     self.cache_hits += 1
-                    for it in items:
-                        it["src_day"] = d
-                        it["turn"] = rows[0][1].get("turn")
-                    self._add_entries(items)
+                    self._add_entries(self._admit(d, items, rows[0][1].get("turn")))
                     self.done_days.add(d)
                 else:
                     # 只补算 covered_through 之后的新轮次（评测按 cutoff 递增访问，一天会被多次碰到）
                     tail = [(i, t) for (i, t) in rows if (t.get("turn") or 0) > cov]
-                    if tail:
+                    if tail and not getattr(self, "frozen", False):
                         todo.append((d, tail, items, cov))
                     else:
-                        for it in items:
-                            it["src_day"] = d
-                            it["turn"] = rows[0][1].get("turn")
-                        self._add_entries(items)
+                        self._add_entries(self._admit(d, items, rows[0][1].get("turn")))
                         self.done_days.add(d)
             else:
                 todo.append((d, rows, [], 0))
@@ -303,7 +320,7 @@ class Engine:
                 if not err:
                     last_turn = max((t.get("turn") or 0) for _, t in by_day[d])
                     self._save_cache(d, merged, last_turn)
-                self._add_entries(items)
+                self._add_entries(self._admit(d, items, by_day[d][0][1].get("turn")))
                 self.done_days.add(d)
         self._enforce_caps()
 
@@ -346,6 +363,20 @@ class Engine:
             except Exception as e:
                 self.errors.append("refine: " + str(e)[:100])
 
+    def _grams_of(self, e):
+        """条目的 2-gram 集合，算一次就挂在条目上。
+
+        2026-11-29：_add_entries 原来是 O(N²) 的纯 Python 比较——每条新记忆都要跟桶里
+        已有条目逐条算 Jaccard，而 _grams 每次都重算。M02 首次装桶 6996 条实测 384.9 秒。
+        缓存 grams + 长度预筛之后 16.4 秒，桶内容逐条一致（Jaccard 有长度上界：
+        min/max < threshold 时不可能达标，直接跳过）。
+        """
+        g = e.get("_g")
+        if g is None:
+            g = _grams(e.get("text"))
+            e["_g"] = g
+        return g
+
     def _add_entries(self, items):
         for it in items:
             text = it["text"]
@@ -357,9 +388,18 @@ class Engine:
                     dup = m
                     break
             if dup is None:
+                lt = len(text)
                 for b in self.buckets.values():
                     for m in b:
-                        if _sim(m["text"], text) >= DEDUPE_SIM:
+                        lm = len(m["text"])
+                        # Jaccard 的上界是 min/max，低于阈值时不可能命中，省掉 grams 计算
+                        if lm and lt and min(lm, lt) / max(lm, lt) < DEDUPE_SIM:
+                            continue
+                        ga, gb = self._grams_of(m), self._grams_of(it)
+                        if not ga or not gb:
+                            continue
+                        inter = len(ga & gb)
+                        if inter and inter / (len(ga) + len(gb) - inter) >= DEDUPE_SIM:
                             dup = m
                             break
                     if dup:
@@ -635,18 +675,14 @@ class Engine:
             except Exception as e:
                 self.errors.append("vec: " + str(e)[:100])
 
-        # 三段式配额：前 QUOTA_FROM 名免配额，之后每实体最多 QUOTA_PER 条
+        # 2026-11-29：这里原来有一段实体配额（前 QUOTA_FROM 名免配额，之后每实体最多
+        # QUOTA_PER 条）。QUOTA_FROM=100 而 top_k=30/40，循环在到 100 之前就 break 了，
+        # 所以那段代码从未执行过——是死代码，删掉。要复现「实体配额」实验的话见
+        # docs/results.md 的负结果（M01 −5.12 / M02 −1.33）。
         picked = []
-        quota = {}
-        for i, e in enumerate(scored):
+        for e in scored:
             if len(picked) >= top_k:
                 break
-            if i >= QUOTA_FROM:
-                ce = [x for x in e["entities"] if x not in GENERIC_ENT and x not in q_ents]
-                if any(quota.get(x, 0) >= QUOTA_PER for x in ce):
-                    continue
-                for x in ce:
-                    quota[x] = quota.get(x, 0) + 1
             picked.append(e)
 
         # 2026-11-28：邻居实体扩展。实测 M02-G126/c 的「爸用旧塞尺片磨成零点一毫米薄钢片
@@ -791,6 +827,10 @@ class Engine:
                         continue
                     if all(want[x] >= SUPP_PER for x in hit):
                         continue
+                    # 2026-11-29：原来是 append，最后 `picked[:max(top_k, len(picked))]` 是
+                    # no-op，所以注入条数实际是 30~35 条不等。改成替换尾部，严格守住 top_k。
+                    if len(picked) >= top_k:
+                        picked.pop()
                     picked.append(e)
                     have.add(id(e))
                     added += 1
@@ -801,7 +841,7 @@ class Engine:
         # 时间词题：按事实日期降序（最新在前）
         if TIME_WORD.search(q):
             picked = sorted(picked, key=lambda e: str(e.get("event_date") or ""), reverse=True)
-        return picked[:max(top_k, len(picked))], scored
+        return picked[:top_k], scored
 
     def _merge_same_topic(self, group):
         """把「同一件事的几条不同说法」并成一条，留信息量最大的那个。
@@ -933,7 +973,18 @@ class MySystem(System):
         self.turns.append(dict(turn))
         self.eng.ingest(dict(turn))
 
+    def begin_tail(self):
+        """自然榜在 cutoff 之后还要喂几轮 tail 给模型看。
+
+        这些轮次绝不能落进共享缓存：原来 flush 会把它们当成「同一天的新轮次」补算并
+        写盘，于是 A 题的 tail 变成了 B 题的注入内容（实测 2026-09-22 的 cache
+        covered_through=834、turn 833 正是 NAT22-M01-D0007 的 tail；mix95 的 D1012
+        注入里出现了 D0007 的 tail 条目）。置 frozen 后 flush 只读不写、不补算。
+        """
+        self.eng.frozen = True
+
     def retrieve(self, question, now, cutoff_turn, item_id=None):
+        self.eng.cutoff_turn = int(cutoff_turn)   # 只允许 cutoff 之前的记忆进注入
         self.eng.flush()
         n = len(self.turns)
         assert n >= cutoff_turn, f"holds {n} turns but cutoff is {cutoff_turn}"
@@ -955,5 +1006,7 @@ class MySystem(System):
         self.eng.done_days &= alive
         for b in self.eng.buckets:
             self.eng.buckets[b] = [e for e in self.eng.buckets[b]
-                                   if (e.get("turn") is None or int(e["turn"]) < token)
+                                   if (e.get("turn") is None or int(e["turn"]) <= token)
                                    and (e.get("src_day") or "") in alive]
+        self.eng.frozen = False
+        self.eng.cutoff_turn = None
