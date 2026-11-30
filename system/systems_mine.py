@@ -46,6 +46,99 @@ CACHE_DIR = os.environ.get("BENCH22_CACHE", "")
 CAPS_BASE = {"entity": 300, "event": 600, "concept": 400}
 CAPS = {b: int(os.environ.get("BENCH22_CAP_" + b.upper(), str(c))) for b, c in CAPS_BASE.items()}
 DEDUPE_SIM = 0.8
+
+# 2026-11-30：提炼模型不知道某年春节是哪天，遇到「大年初二」「正月初五」「腊月廿三」
+# 会自己瞎换算——实测同一条约定被写成 2027-02-06 / 02-08 / 02-09 三个不同的日期，
+# 而那年春节是 02-06，初二该是 02-07。日期一错，到期块永远选不中它。
+# 所以加载缓存时用这张表把农历日期重算一遍，覆盖模型写的 event_date。
+SPRING_FESTIVAL = {2023: (1, 22), 2024: (2, 10), 2025: (1, 29), 2026: (2, 17),
+                   2027: (2, 6), 2028: (1, 26), 2029: (2, 13), 2030: (2, 3)}
+CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8,
+          "九": 9, "十": 10, "十一": 11, "十二": 12, "十三": 13, "十四": 14, "十五": 15,
+          "廿一": 21, "廿二": 22, "廿三": 23, "廿四": 24, "廿五": 25, "廿六": 26,
+          "廿七": 27, "廿八": 28, "廿九": 29, "三十": 30}
+LUNAR_DAY = re.compile(r"(?:大年|农历|正月)初([一二三四五六七八九十]{1,2})")
+LUNAR_MONTH = re.compile(r"腊月(廿[一二三四五六七八九]|[一二三四五六七八九]|三十)")
+
+
+WEEKDAY_CN = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "日": 7, "天": 7}
+
+
+def _probe_dates(q, now):
+    """把问题里的相对日期换算成绝对日期。
+
+    2026-11-30：probe 说「周六那天中午……」，而记忆的 event_date 就是 10-17（周六），
+    引擎却只把「周六」当成一个普通二字词（值 8.5 分），结果那条排第 49、进不了注入。
+    event_date 这个字段等于白存。这里把相对词换算成日期，打分时直接对 event_date 加分。
+    """
+    import datetime as _dt
+    out = set()
+    try:
+        d0 = _dt.date(int(str(now)[:4]), int(str(now)[5:7]), int(str(now)[8:10]))
+    except Exception:
+        return out
+    # 只认**明确的未来日期**。不认「今天/明天」——那几乎是每道题都有的词，
+    # 会给所有 event_date=今天 的条目一起加 40 分（实测 implicit 因此掉了 2.3）。
+    m = re.search(r"(下下|下|这|本)?\s*(?:周|星期|礼拜)([一二三四五六日天])", q)
+    if m:
+        n = WEEKDAY_CN.get(m.group(2))
+        if n:
+            delta = (n - d0.isoweekday()) % 7
+            if m.group(1) == "下":
+                delta = delta + 7 if delta == 0 else delta + 7
+            elif m.group(1) == "下下":
+                delta += 14
+            out.add(d0 + _dt.timedelta(days=delta))
+    if re.search(r"月底|月末", q):
+        nxt = (_dt.date(d0.year + (d0.month // 12), (d0.month % 12) + 1, 1))
+        out.add(nxt - _dt.timedelta(days=1))
+    if re.search(r"下个?月", q):
+        y, mth = (d0.year + 1, 1) if d0.month == 12 else (d0.year, d0.month + 1)
+        out.add(_dt.date(y, mth, 1))
+    return out
+
+
+def _cn_date(iso):
+    """'2027-02-09' -> '2027年2月9日'（用于替换原文里的中文日期）。"""
+    try:
+        y, m, d = str(iso).split("-")
+        return "%d年%d月%d日" % (int(y), int(m), int(d))
+    except Exception:
+        return ""
+
+
+def _lunar_fix(text, src_day, event_date):
+    """把文本里的农历日期换成公历，返回新的 event_date（算不出就原样返回）。"""
+    s = str(text or "")
+    try:
+        y = int(str(src_day or event_date or "")[:4])
+    except Exception:
+        return event_date
+    if not y or y not in SPRING_FESTIVAL and (y + 1) not in SPRING_FESTIVAL:
+        return event_date
+    m = LUNAR_DAY.search(s)
+    if m:
+        n = CN_NUM.get(m.group(1) or m.group(2) or "")
+        # 记录日在 11~12 月时，说的多半是次年春节
+        yy = y + 1 if int(str(src_day or "0")[5:7] or 0) >= 11 else y
+        base = SPRING_FESTIVAL.get(yy)
+        if n and base:
+            import datetime as _dt
+            d = _dt.date(yy, base[0], base[1]) + _dt.timedelta(days=n - 1)
+            return d.isoformat()
+    m = LUNAR_MONTH.search(s)
+    if m:
+        n = CN_NUM.get(m.group(1) or "")
+        yy = y + 1 if int(str(src_day or "0")[5:7] or 0) >= 11 else y
+        base = SPRING_FESTIVAL.get(yy)
+        if n and base:
+            import datetime as _dt
+            # 腊月按 30 天算（大小月差一天，比瞎猜准）
+            d = _dt.date(yy, base[0], base[1]) - _dt.timedelta(days=30 - n)
+            return d.isoformat()
+    return event_date
+
+
 # 2026-11-29：QUOTA_FROM / QUOTA_PER 已随死代码一起删除。原意是「前 100 名免配额，
 # 之后每实体最多 4 条」，但 top_k=30/40 时循环在到 100 之前就 break，从未执行。
 # 这个思路本身实测也是负的（M01 −5.12 / M02 −1.33），详见 docs/results.md。
@@ -215,9 +308,28 @@ class Engine:
         for it in items:
             if it.get("turn") is None:
                 it["turn"] = first_turn
-            if cut and (it.get("turn") or 0) > cut:
-                continue
+            # 2026-11-30：这里原来会按当前题的 cutoff 丢掉 turn 更大的条目，但
+            # done_days 仍然把那一天标记为「已处理」——于是**永久丢失**，后面的题
+            # 再也不会重新加载它。实测：M02-G151/g 的「单据放在他抽屉里」就是这么
+            # 没的（前面一道 cutoff 更小的题先加载了 11-25，把它挡住）。
+            # 现在加载阶段不滤，合规过滤放到 retrieve 里的视图过滤（_cut）做。
             it["src_day"] = d
+            # 农历日期重算（模型自己换算会错，见 _lunar_fix 注释）
+            if os.environ.get("BENCH22_LUNAR") != "0":
+                ed = _lunar_fix(it.get("text"), d, it.get("event_date"))
+                if ed != it.get("event_date"):
+                    it["_date_fixed"] = it.get("event_date") or ""
+                    # 光改 event_date 不够：条目原文里还嵌着模型算错的日期
+                    # （「大年初二（2027-02-09）把绘本借给桐桐」），模型会照着那个日子答。
+                    txt = str(it.get("text") or "")
+                    old_iso = str(it.get("event_date") or "")
+                    if old_iso and old_iso in txt:
+                        txt = txt.replace(old_iso, ed)
+                    old_cn = _cn_date(old_iso)
+                    if old_cn and old_cn in txt:
+                        txt = txt.replace(old_cn, _cn_date(ed))
+                    it["text"] = txt
+                    it["event_date"] = ed
             out.append(it)
         return out
 
@@ -380,6 +492,9 @@ class Engine:
     def _add_entries(self, items):
         for it in items:
             text = it["text"]
+            _dbg = os.environ.get("BENCH22_DEBUG_DUE") == "1" and "单据放在他抽屉里" in str(text)
+            if _dbg:
+                print("[add] day=%s turn=%s 进库" % (it.get("src_day"), it.get("turn")), flush=True)
             bucket = it["bucket"] if it["bucket"] in self.buckets else "event"
             # 近重复：相似度高 → 合并（数字变了就替换文本）
             dup = None
@@ -405,6 +520,9 @@ class Engine:
                     if dup:
                         break
             if dup:
+                if _dbg:
+                    print("[add] 被判重复，并进: %s | 数字旧=%s 新=%s"
+                          % (str(dup.get("text"))[:36], _nums(dup["text"]), _nums(text)), flush=True)
                 if _nums(dup["text"]) != _nums(text) and _nums(text):
                     dup["text"] = text
                     if it.get("event_date"):
@@ -571,10 +689,20 @@ class Engine:
         grams = _grams(q)
         qchars = [c for c in q if c not in STOP]
         qdate = self._qdate(q, now)
+        # 2026-11-30：问题里的相对日期（周六/明天/下周三/月底）换算成绝对日期，
+        # 打分时直接对记忆的 event_date 加分——否则 event_date 白存。
+        qdates = {d.isoformat() for d in _probe_dates(q, now)} if os.environ.get("BENCH22_QDATE") != "0" else set()
         num_ask = bool(NUM_ASK.search(q))
         date_ask = bool(DATE_ASK.search(q))
 
+        # 2026-11-30：按 cutoff 过滤视图。原来只在「加载缓存」那一步过滤，可题目是按
+        # 各自 cutoff 先后跑的：前一题 cutoff 大，把后面的天都装进了桶；后一题 cutoff
+        # 小，却照样看得见那些条目（既不丢记忆，又是泄漏）。这里每次检索都过滤一遍视图，
+        # 不动桶本身——桶里的条目留着，后面的题 cutoff 变大时还要用。
         ents = self.entries()
+        _cut = getattr(self, "cutoff_turn", None)
+        if _cut:
+            ents = [e for e in ents if e.get("turn") is None or int(e["turn"]) <= _cut]
         N = max(1, len(ents))
         df = {}
         for e in ents:
@@ -611,6 +739,11 @@ class Engine:
             kw = sum(1 for x in e["entities"] if x and x in q)
             e["_s"] = s          # 只记字面命中强度，用来判「这句话有没有锚点」
             base = self.weight(e) + s * LIT_W + ch * 2 + kw * 12
+            # 2026-11-30：probe 点名了某天（「周六」「明天」「下周三」）而这条记忆的
+            # event_date 正好是那天 —— 直接顶上去。实测 G127/a 的台虎钳条目靠「周六」
+            # 只拿 8.5 字面分、排第 49；加这一档之后能进前 10。
+            if qdates and str(e.get("event_date") or "")[:10] in qdates:
+                base += 40
             if num_ask and NUM_IN_TEXT.search(t):
                 base += 28
             if date_ask and e.get("event_date"):
@@ -799,6 +932,10 @@ class Engine:
                     due.append(e)
                 if due:
                     due.sort(key=lambda x: (-(x.get("importance") or 5), str(x.get("src_day") or "")))
+                    if os.environ.get("BENCH22_DEBUG_DUE") == "1":
+                        print("[due] 候选%d: %s" % (len(due), " | ".join(
+                            "%s/%s/%s" % (str(e.get("src_day"))[:10], e.get("importance"), str(e.get("text"))[:24])
+                            for e in due)), flush=True)
                     # 2026-11-28：到期块内同主题归并。实测 D1004 的到期块里「存电费」
                     # 有四条不同说法，把该提的「戒奶茶解禁」挤到第 3 条，模型顺着电费答。
                     # 字面相似度分不开（同主题 0.10、无关 0.26），只有语义能分（同 0.73+，异 ≤0.69）。
@@ -899,6 +1036,8 @@ class Engine:
                 picked = out2
             except Exception as ex:
                 self.errors.append("group: " + str(ex)[:80])
+        if os.environ.get("BENCH22_RERANK") == "1":
+            picked = self._rerank(q, picked, scored, top_k)
         return picked[:top_k], scored
 
     GROUP_PROMPT = """下面是被挑出来的若干条记忆，编号从 1 开始。它们要一起给答题模型看。
@@ -1049,6 +1188,46 @@ class Engine:
                 return ""
         return ""
 
+    def _rerank(self, q, picked, scored, top_k):
+        """把候选池交给 rerank 模型精挑 top_k 条（Qwen RAG 基线就是这么做的）。
+
+        2026-11-30：Qwen RAG 在 M02 上 47.4，我们 37.9。差别不在「压缩丢细节」
+        （单条完备率实测 81%），在它有一道 rerank：向量 + BM25 出 40 个候选，
+        rerank 精挑 10 个，筛掉的根本不进注入。我们一直是按字面分直接取前 30。
+        到期块条目强制保留，只对非到期条目做 rerank。
+        """
+        pool = int(os.environ.get("BENCH22_RERANK_POOL", "60"))
+        keep = [e for e in picked if e.get("_due")]
+        keep_ids = {id(e) for e in keep}
+        rest = [e for e in scored if id(e) not in keep_ids][:pool]
+        if len(rest) < 2:
+            return picked[:top_k]
+        try:
+            lines = ["%d. %s" % (i, str(e.get("text") or "")[:200]) for i, e in enumerate(rest)]
+            prompt = ("用户刚说：" + q + "\n\n下面是 " + str(len(rest)) + " 条旧记忆，编号从 0 开始。\n"
+                      "请按「这条记忆对回答用户这句话有没有用」排序，最有用在前。\n"
+                      "只输出编号，逗号分隔，不要解释，也不要漏掉编号：\n\n" + "\n".join(lines))
+            r = self.gw.chat(CONDENSE_MODEL, [{"role": "user", "content": prompt}], "retrieve", "rr",
+                             temperature=0, max_tokens=400, thinking={"type": "disabled"})
+            txt = r["choices"][0]["message"].get("content") or ""
+            order = [int(x) for x in re.findall(r"\d+", txt)]
+            seen = set()
+            out = list(keep)
+            for i in order:
+                if 0 <= i < len(rest) and i not in seen:
+                    seen.add(i)
+                    out.append(rest[i])
+                if len(out) >= top_k:
+                    break
+            if len(out) < top_k:          # 模型漏了编号就把剩下的按原序补上
+                for i, e in enumerate(rest):
+                    if i not in seen and len(out) < top_k:
+                        out.append(e)
+            return out[:top_k]
+        except Exception as ex:
+            self.errors.append("rerank: " + str(ex)[:80])
+            return picked[:top_k]
+
     def render(self, entries, now):
         if not entries:
             return "（没有相关的旧记忆）"
@@ -1148,9 +1327,11 @@ class MySystem(System):
         del self.eng.turns[token:]
         alive = {_day(t) for t in self.eng.turns if _day(t)}
         self.eng.done_days &= alive
-        for b in self.eng.buckets:
-            self.eng.buckets[b] = [e for e in self.eng.buckets[b]
-                                   if (e.get("turn") is None or int(e["turn"]) <= token)
-                                   and (e.get("src_day") or "") in alive]
+        # 2026-11-30：这里原来会按 turn / src_day 把桶里的条目删掉，而 done_days 保留了
+        # 那些天的记录——于是删掉的东西再也不会重新加载，**永久丢失**。
+        # 实测：M02-G151/g 的「老霍提醒…单据放在他抽屉里」被前面一道 cutoff 更小的题
+        # 删掉，到它自己跑的时候到期块只剩 3 条，模型永远看不到「单据」。
+        # 现在按 cutoff 过滤改成检索时的视图过滤（见 retrieve 里的 _cut），桶里多留无害，
+        # 所以这里不再删条目。
         self.eng.frozen = False
         self.eng.cutoff_turn = None
